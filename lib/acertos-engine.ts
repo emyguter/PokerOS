@@ -693,14 +693,6 @@ export function maisDias(dataISO: string, dias: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-// Espelho de diaSeguinte — usado pra achar o period_end do período ANTERIOR
-// a um period_start (períodos são semanas contíguas, sem buraco).
-export function diaAnterior(dataISO: string): string {
-  const d = paraUTC(dataISO);
-  d.setUTCDate(d.getUTCDate() - 1);
-  return d.toISOString().slice(0, 10);
-}
-
 // Extras de calcularTotalAcerto que PRECISAM entrar na checagem de
 // "quitado" (o Suporte paga o Total de verdade, não só valor_acerto +
 // Indicação + Bilhetes — mesmo motivo do fix LEGENDARY pe acima, agora
@@ -767,102 +759,6 @@ async function buscarExtrasQuitacaoPorPeriodo(
   return resultado;
 }
 
-// Clubes cujo Acerto do período (achado pelo period_end) já foi 100% quitado
-// por um Pagamento vinculado DIRETO (acerto_id, não por data) — usado pra
-// decidir se uma Antecipação datada na semana seguinte a esse período ainda
-// precisa deslocar pra trás pra ajudar a quitar essa Diferença, ou se ela já
-// pode contar pra própria semana dela (ver buscarPendenciasAntecipacao e
-// buscarAntecipacaoEnvios). Só olha Pagamento (o único tipo que grava
-// acerto_id direto) — Antecipação nunca tem acerto_id, é sempre casada por
-// data (por isso a pergunta "já foi quitado?" faz sentido em primeiro lugar).
-//
-// "Quitado" por padrão pra todo mundo (Set(clubIds) inteiro) — só sai da
-// lista quem tem um Acerto de verdade nesse período AINDA devendo. Sem
-// Acerto nenhum nesse period_end (clube não jogou essa semana, ou a Liga
-// nem teve import nessa data) conta como quitado também — não tem Diferença
-// nenhuma pra "ainda dever" (achado no INSTA PIX POK: sem Acerto pro
-// period_end anterior, a função devolvia um Set vazio — todo mundo "não
-// quitado" — e uma Antecipação dentro da própria semana ficava travada sem
-// nenhum jeito de contar, nem pra trás, que também não tinha Acerto pra ir).
-export async function clubesComDiferencaQuitada(clubIds: string[], periodEnd: string): Promise<Set<string>> {
-  const quitados = new Set(clubIds);
-  if (clubIds.length === 0 || !periodEnd) return quitados;
-
-  const { data: importsData } = await supabase.from("imports").select("id, period_start").eq("period_end", periodEnd);
-  const importIds = (importsData ?? []).map((i) => i.id as string);
-  if (importIds.length === 0) return quitados;
-  const periodStartPorImport = new Map((importsData ?? []).map((i) => [i.id as string, i.period_start as string]));
-
-  const { data: acertosData } = await supabase
-    .from("acertos")
-    .select("id, import_id, club_id, valor_acerto, indicacao_valor, bilhetes")
-    .in("import_id", importIds)
-    .in("club_id", clubIds);
-  const porClube = new Map<string, { acertoId: string; importId: string; valorAcerto: number }>();
-  for (const a of (acertosData ?? []) as { id: string; import_id: string; club_id: string | null; valor_acerto: number; indicacao_valor: number | null; bilhetes: number | null }[]) {
-    // Compara o Pagamento contra o valor COMPLETO (valor_acerto + Indicação +
-    // Bilhetes), não só o valor cru do motor — Indicação/Bilhetes também
-    // entram no Total que o Suporte de fato paga (calcularTotalAcerto, "nada
-    // pode ficar de fora"). Achado pelo Cássio: LEGENDARY pe pagou 844,20 (o
-    // Total certo, valor_acerto -874,90 + Indicação +30,70) e mesmo assim a
-    // semana seguinte mostrava -30,70 de Pendência arrastada + multa em cima
-    // — comparando só contra o valor_acerto cru (-874,90), sobrava
-    // exatamente o valor da Indicação como "dívida" fantasma, porque ela
-    // nunca entrava dos dois lados da conta. Segurança/Lançamentos
-    // liberados/Rakeback de Agentes entram logo abaixo (ver
-    // buscarExtrasQuitacaoPorPeriodo), mesmo motivo, achado no Agreste_Poker.
-    if (a.club_id) porClube.set(a.club_id, { acertoId: a.id, importId: a.import_id, valorAcerto: a.valor_acerto + (a.indicacao_valor ?? 0) + (a.bilhetes ?? 0) });
-  }
-  if (porClube.size === 0) return quitados;
-
-  const acertoIds = [...porClube.values()].map((v) => v.acertoId);
-  const acertoIdParaClube = new Map([...porClube].map(([clubId, v]) => [v.acertoId, clubId]));
-  const pedidosExtras = [...porClube].map(([clubId, v]) => ({
-    clubId,
-    importId: v.importId,
-    start: periodStartPorImport.get(v.importId) ?? periodEnd,
-    end: periodEnd,
-  }));
-  // Só o lado Suporte, não o par da Genia — senão dobra o Valor Pago (mesma
-  // regra usada em toda soma de Pagamento/Envio no resto do app).
-  const [{ data: pagamentosData }, { data: clubsCryptoData }, extrasPorChave] = await Promise.all([
-    supabase
-      .from("lancamentos")
-      .select("acerto_id, natureza, valor, pago_crypto")
-      .in("acerto_id", acertoIds)
-      .eq("tipo", "pagamento")
-      .eq("origem", "suporte"),
-    supabase.from("clubs").select("id, crypto_rebate_pct").in("id", clubIds),
-    buscarExtrasQuitacaoPorPeriodo(pedidosExtras),
-  ]);
-  const pctCryptoPorClube = new Map((clubsCryptoData ?? []).map((c) => [c.id as string, (c.crypto_rebate_pct as number | null) ?? 0]));
-  const pagoPorAcerto = new Map<string, number>();
-  for (const p of (pagamentosData ?? []) as { acerto_id: string; natureza: "credito" | "debito"; valor: number; pago_crypto: boolean | null }[]) {
-    // Pagamento via crypto chega já com o desconto aplicado — regrossa pelo %
-    // do clube antes de comparar com a Dívida original (sem desconto).
-    const pct = acertoIdParaClube.has(p.acerto_id) ? pctCryptoPorClube.get(acertoIdParaClube.get(p.acerto_id)!) ?? 0 : 0;
-    const valor = p.pago_crypto && pct ? regrossarValorCrypto(p.valor, pct) : p.valor;
-    pagoPorAcerto.set(p.acerto_id, (pagoPorAcerto.get(p.acerto_id) ?? 0) + (p.natureza === "credito" ? valor : -valor));
-  }
-  for (const [clubId, { acertoId, importId, valorAcerto: valorAcertoBase }] of porClube) {
-    const valorAcerto = valorAcertoBase + (extrasPorChave.get(`${clubId}:${importId}`) ?? 0);
-    const pago = pagoPorAcerto.get(acertoId) ?? 0;
-    const resto = valorAcerto + pago;
-    // "Quitado" não é só bater exatamente em zero — um Pagamento que
-    // ultrapassa o que devia (acontece: o Suporte manda um valor redondo,
-    // não centavo a centavo) também fecha a Diferença original, só que com
-    // sobra pro outro lado (achado no AMORIM PLUS: Diferença de -11.243,40
-    // fechada por um Pagamento de +11.977,22, sobrando +733,82 — mesmo assim
-    // já não deve mais nada da semana original). Só continua "não quitado"
-    // enquanto o resto ainda estiver do MESMO lado (sinal) da Diferença
-    // original — sem Pagamento nenhum, resto === valorAcerto, cai aqui
-    // igual sempre foi.
-    const naoQuitado = valorAcerto > 0.005 ? resto > 0.005 : valorAcerto < -0.005 ? resto < -0.005 : false;
-    if (naoQuitado) quitados.delete(clubId);
-  }
-  return quitados;
-}
-
 // Pendências/Antecipação = lançamentos de Antecipação do Suporte já
 // conciliados (conciliado_com preenchido = já casou com o par da Genia) —
 // confirmado com o Cássio. Soma só o lado Suporte (o real) e não o par da
@@ -874,21 +770,15 @@ export async function clubesComDiferencaQuitada(clubIds: string[], periodEnd: st
 // Antecipação lançada/conciliada DEPOIS disso não aparecia até alguém
 // clicar em "Recalcular").
 //
-// Duas fontes somam pro período P (periodStart–periodEnd):
-//  1. Antecipação datada na semana INTEIRA seguinte a P (diaSeguinte(fim) a
-//     fim+7) — o Suporte só sabe a Diferença de uma semana depois que ela
-//     fecha, então um lançamento datado durante a semana seguinte está
-//     pagando ESSA semana que já fechou (achado no Royal Star: Antecipação
-//     datada 19-20/08 contando no Acerto 17-23 em vez do 10-16). MAS só
-//     conta aqui se a Diferença de P AINDA não foi quitada por um Pagamento
-//     vinculado direto — se já foi (caso Dont Do Mistakes: Pagamento de
-//     317,35 fechou a Diferença de 317,35 do 10-16 certinho), essa
-//     Antecipação não é "resto" nenhum de P, é adiantamento de verdade pra
-//     semana seguinte, e conta lá (fonte 2 abaixo), não aqui.
-//  2. Antecipação datada dentro do PRÓPRIO período P — só conta aqui se a
-//     Diferença do período ANTERIOR a P já tiver sido quitada por Pagamento
-//     vinculado (senão essa mesma Antecipação já foi contada lá, pela fonte
-//     1 do período anterior — contar dos dois lados dobraria o valor).
+// Antecipação datada dentro do PRÓPRIO período P conta nele, sempre — nunca
+// é puxada pra um período anterior ainda em aberto (pedido explícito do
+// Cássio: "o pagamento deve ser colocado na semana q foi feito. Nunca dei a
+// ordem para puxar de uma semana da frente pra fechar a semana anterior. Por
+// isso tem rollover, pra não cobrar multa nestes casos" — achado no AMORIM
+// PLUS: dívida antiga nunca fechava, então toda Antecipação nova acabava
+// sendo jogada de volta pra tentar quitar o passado). Dívida que sobra
+// continua em aberto e vira saldo arrastado normalmente (ver
+// buscarSaldoArrastado), que já é o mecanismo pensado pra isso.
 export async function buscarPendenciasAntecipacao(
   clubIds: string[],
   periodStart: string,
@@ -907,30 +797,21 @@ export async function buscarPendenciasAntecipacao(
   if (clubIds.length === 0 || !periodStart) return mapa;
 
   const fim = periodEnd || periodStart;
-  const baseQuery = () =>
+
+  const [{ data: proprias }, arrastado] = await Promise.all([
     supabase
       .from("lancamentos")
       .select("clube_id, natureza, valor")
       .in("clube_id", clubIds)
       .eq("tipo", "antecipacao")
       .eq("origem", "suporte")
-      .not("conciliado_com", "is", null);
-
-  const [{ data: deslocadas }, { data: proprias }, quitadoAtual, quitadoAnterior, arrastado] = await Promise.all([
-    baseQuery().gte("data_lancamento", diaSeguinte(fim)).lte("data_lancamento", maisDias(fim, 7)),
-    baseQuery().gte("data_lancamento", periodStart).lte("data_lancamento", fim),
-    clubesComDiferencaQuitada(clubIds, fim),
-    clubesComDiferencaQuitada(clubIds, diaAnterior(periodStart)),
+      .not("conciliado_com", "is", null)
+      .gte("data_lancamento", periodStart)
+      .lte("data_lancamento", fim),
     arrastadoPreCalculado ? Promise.resolve(arrastadoPreCalculado) : buscarSaldoArrastado(clubIds, fim),
   ]);
 
-  for (const row of (deslocadas ?? []) as { clube_id: string; natureza: "credito" | "debito"; valor: number }[]) {
-    if (quitadoAtual.has(row.clube_id)) continue;
-    const delta = row.natureza === "credito" ? row.valor : -row.valor;
-    mapa.set(row.clube_id, (mapa.get(row.clube_id) ?? 0) + delta);
-  }
   for (const row of (proprias ?? []) as { clube_id: string; natureza: "credito" | "debito"; valor: number }[]) {
-    if (!quitadoAnterior.has(row.clube_id)) continue;
     const delta = row.natureza === "credito" ? row.valor : -row.valor;
     mapa.set(row.clube_id, (mapa.get(row.clube_id) ?? 0) + delta);
   }
@@ -1103,9 +984,6 @@ export async function buscarSaldoArrastado(clubIds: string[], periodEnd: string)
     periodos.sort((a, b) => a.end.localeCompare(b.end));
     const antecipacoes = antecipPorClube.get(clubId) ?? [];
     const faixas = faixasPorClube.get(clubId) ?? [];
-    // Sem período nenhum antes do primeiro da lista: conta como "quitado" —
-    // mesma regra de clubesComDiferencaQuitada (sem Acerto, nada devendo).
-    let quitadoDiretoAnterior = true;
     // Multa vira PARTE DO SALDO de verdade (não só um número calculado só
     // pra mostrar na tela) — achado no caso LIGA VENEZOLANA: o card
     // mostrava Total com multa embutida, o Suporte pagou exatamente esse
@@ -1138,17 +1016,22 @@ export async function buscarSaldoArrastado(clubIds: string[], periodEnd: string)
     for (const p of periodos) {
       const pago = pagoPorAcerto.get(p.acertoId) ?? 0;
       const restoDireto = p.valorAcerto + pago;
-      const quitadoDireto = p.valorAcerto > 0.005 ? restoDireto <= 0.005 : p.valorAcerto < -0.005 ? restoDireto >= -0.005 : true;
-      const deslocadaIni = diaSeguinte(p.end);
-      const deslocadaFim = maisDias(p.end, 7);
-      let deslocada = 0;
+      // Antecipação conta na semana em que foi lançada, ponto — nunca
+      // "puxada" pra uma semana anterior ainda em aberto (pedido explícito
+      // do Cássio: "o pagamento deve ser colocado na semana q foi feito.
+      // Nunca dei a ordem para puxar de uma semana da frente pra fechar a
+      // semana anterior. Por isso tem rollover, pra não cobrar multa nestes
+      // casos" — achado no AMORIM PLUS: uma Antecipação nova, datada já
+      // dentro da semana seguinte, estava sendo jogada de volta pra quitar
+      // a dívida antiga só porque essa dívida nunca fechava). Dívida que
+      // sobra na semana continua em aberto e vira multa/sequência normal
+      // aqui embaixo — é justamente o rollover que existe pra isso.
       let propria = 0;
       for (const a of antecipacoes) {
         const delta = a.natureza === "credito" ? a.valor : -a.valor;
-        if (!quitadoDireto && a.data >= deslocadaIni && a.data <= deslocadaFim) deslocada += delta;
-        if (quitadoDiretoAnterior && a.data >= p.start && a.data <= p.end) propria += delta;
+        if (a.data >= p.start && a.data <= p.end) propria += delta;
       }
-      const resto = restoDireto + deslocada + propria;
+      const resto = restoDireto + propria;
       saldo += resto;
       if (sequenciaDesde !== null) {
         if (!sequenciaSemMulta && faixas.length > 0) {
@@ -1179,7 +1062,6 @@ export async function buscarSaldoArrastado(clubIds: string[], periodEnd: string)
         sequenciaBaseUltimaSemana = 0;
         sequenciaSemMulta = false;
       }
-      quitadoDiretoAnterior = quitadoDireto;
     }
     // Sequência ainda em aberto no fim do período pedido (nunca foi coberta
     // por nenhum período seguinte): anda as semanas que faltam até

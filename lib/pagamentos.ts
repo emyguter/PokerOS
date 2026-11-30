@@ -1,6 +1,6 @@
 import { supabase } from './supabase'
 import { calcularTotalAcerto, buscarSecurityEDividasPorClube, regrossarValorCrypto } from './relatorio-acerto'
-import { diaSeguinte, maisDias, diaAnterior, clubesComDiferencaQuitada, buscarRakebackAgentesPorClube, buscarSaldoArrastado, buscarPendenciasAntecipacao, buscarAcertoComoAgente } from './acertos-engine'
+import { diaSeguinte, maisDias, buscarRakebackAgentesPorClube, buscarSaldoArrastado, buscarPendenciasAntecipacao, buscarAcertoComoAgente } from './acertos-engine'
 
 export type TipoEnvio = 'pagamento' | 'antecipacao'
 
@@ -268,42 +268,24 @@ export async function valorAcertoCompletoPorRow(lista: AcertoCompletoRow[], peri
 // resumido em Valor Pago) lançada no clube — vira Envio (crédito soma,
 // débito subtrai), igual Pagamento (pedido do Cássio). `clube_id` é
 // resolvido pro `acerto_id` certo pelo chamador (mapa 1 clube = 1 Acerto no
-// período, ver acertoIdPorClube). Mesma regra de duas fontes de
-// buscarPendenciasAntecipacao (ver lá pro caso completo, achado no Dont Do
-// Mistakes): Antecipação datada na semana seguinte ao período só conta aqui
-// se a Diferença do período AINDA não foi quitada por um Pagamento
-// vinculado direto; Antecipação datada dentro do próprio período só conta
-// aqui se a Diferença do período ANTERIOR já tiver sido quitada (senão já
-// foi contada lá, pela outra fonte) — sem isso, um Pagamento que já fechou a
-// Diferença exata da semana anterior fazia uma Antecipação extra (que era
-// adiantamento de verdade pra essa semana) "sumir" do Acerto errado.
+// período, ver acertoIdPorClube). Conta sempre no período em que foi
+// datada — nunca deslocada pra um período anterior ainda em aberto (mesmo
+// pedido do Cássio aplicado em buscarPendenciasAntecipacao, ver lá pro caso
+// completo).
 async function buscarAntecipacaoEnvios(clubIds: string[], periodStart: string, periodEnd: string): Promise<LancamentoBrutoRow[]> {
   if (clubIds.length === 0 || !periodStart) return []
   const fim = periodEnd || periodStart
-  const baseQuery = () =>
-    supabase
-      .from('lancamentos')
-      .select('id, clube_id, natureza, valor, data_lancamento, pago_crypto')
-      .in('clube_id', clubIds)
-      .eq('tipo', 'antecipacao')
-      .eq('origem', 'suporte')
-      .not('conciliado_com', 'is', null)
+  const { data } = await supabase
+    .from('lancamentos')
+    .select('id, clube_id, natureza, valor, data_lancamento, pago_crypto')
+    .in('clube_id', clubIds)
+    .eq('tipo', 'antecipacao')
+    .eq('origem', 'suporte')
+    .not('conciliado_com', 'is', null)
+    .gte('data_lancamento', periodStart)
+    .lte('data_lancamento', fim)
 
-  const [{ data: deslocadas }, { data: proprias }, quitadoAtual, quitadoAnterior] = await Promise.all([
-    baseQuery().gte('data_lancamento', diaSeguinte(fim)).lte('data_lancamento', maisDias(fim, 7)),
-    baseQuery().gte('data_lancamento', periodStart).lte('data_lancamento', fim),
-    clubesComDiferencaQuitada(clubIds, fim),
-    clubesComDiferencaQuitada(clubIds, diaAnterior(periodStart)),
-  ])
-
-  const linhas: LancamentoBrutoRow[] = []
-  for (const row of (deslocadas ?? []) as LancamentoBrutoRow[]) {
-    if (!quitadoAtual.has(row.clube_id)) linhas.push(row)
-  }
-  for (const row of (proprias ?? []) as LancamentoBrutoRow[]) {
-    if (quitadoAnterior.has(row.clube_id)) linhas.push(row)
-  }
-  return linhas
+  return (data ?? []) as LancamentoBrutoRow[]
 }
 
 // Caução lançada no clube dentro do período — NÃO vira Envio (ver
