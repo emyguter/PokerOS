@@ -1,6 +1,6 @@
 import { supabase } from './supabase'
 import { calcularTotalAcerto, buscarSecurityEDividasPorClube, regrossarValorCrypto } from './relatorio-acerto'
-import { diaSeguinte, maisDias, diaAnterior, clubesComDiferencaQuitada, buscarRakebackAgentesPorClube, buscarSaldoArrastado, buscarAcertoComoAgente } from './acertos-engine'
+import { diaSeguinte, maisDias, diaAnterior, clubesComDiferencaQuitada, buscarRakebackAgentesPorClube, buscarSaldoArrastado, buscarPendenciasAntecipacao, buscarAcertoComoAgente } from './acertos-engine'
 
 export type TipoEnvio = 'pagamento' | 'antecipacao'
 
@@ -172,7 +172,18 @@ export function agregarPagamentos(acertos: AcertoRow[], pagamentos: PagamentoRow
 // Total -2.003,51 (Total do clube -1.914,01 + Total como Agente -89,50),
 // mas "Qual Acerto está sendo pago?" oferecia só -1.914,01, sem a parte de
 // Agente, quebrando o "tem que constar exatamente o mesmo valor" pedido.
-export async function valorAcertoCompletoPorRow(lista: AcertoCompletoRow[], periodStart: string, periodEnd: string): Promise<{ valorAcertoPorId: Map<string, number>; extraPorClube: Map<string, number> }> {
+//
+// `pendenciaCompleta` (default false, só o LancarForm liga): o resto dos
+// chamadores quer só a parte ARRASTADA (ver comentário acima); o Lançamento
+// quer o total cheio igual o card, incluindo a Antecipação do PRÓPRIO
+// período. Sem essa flag o LancarForm tinha que buscar
+// buscarPendenciasEAntecipacaoAoVivo por fora e SOMAR em cima do resultado
+// daqui — só que essa função já inclui o arrastado de novo por dentro,
+// dobrando ele (achado no AMORIM PLUS: "Qual Acerto" oferecendo
+// R$-5.353,84/-3.243,40 enquanto o card mostrava -7.353,44/-6.243,40 pras
+// mesmas semanas — a diferença batia exatamente com o valor arrastado
+// contado 2x). Agora entra direto aqui, uma vez só.
+export async function valorAcertoCompletoPorRow(lista: AcertoCompletoRow[], periodStart: string, periodEnd: string, pendenciaCompleta = false): Promise<{ valorAcertoPorId: Map<string, number>; extraPorClube: Map<string, number> }> {
   const clubIds = [...new Set(lista.map((a) => a.club_id).filter((id): id is string => !!id))]
   const rakeTotalPorClube = new Map(lista.filter((a) => a.club_id).map((a) => [a.club_id as string, a.rake_total]))
 
@@ -221,12 +232,20 @@ export async function valorAcertoCompletoPorRow(lista: AcertoCompletoRow[], peri
     extraPorClube.set(l.clube_id, (extraPorClube.get(l.clube_id) ?? 0) + (l.natureza === 'credito' ? l.valor : -l.valor))
   }
 
+  // Passa o arrastado já calculado pra não rodar buscarSaldoArrastado (a
+  // parte pesada) de novo por dentro — mesmo cuidado de buscarMultaAtual.
+  const pendenciaCompletaPorClube = pendenciaCompleta
+    ? await buscarPendenciasAntecipacao(clubIds, periodStart, periodEnd || periodStart, arrastadoPorClube)
+    : null
+
   const valorAcertoPorId = new Map<string, number>()
   for (const a of lista) {
     const extras = a.club_id ? extrasPorClube.get(a.club_id) : undefined
     const totalBase = calcularTotalAcerto(a.valor_acerto, {
       bilhetes: a.bilhetes,
-      pendenciasAntecipacao: a.club_id ? arrastadoPorClube.get(a.club_id)?.total ?? 0 : 0,
+      pendenciasAntecipacao: a.club_id
+        ? (pendenciaCompletaPorClube ? pendenciaCompletaPorClube.get(a.club_id) : arrastadoPorClube.get(a.club_id)?.total) ?? 0
+        : 0,
       security: extras?.security ?? 0,
       indicacaoValor: a.indicacao_valor,
       lancamentosLiquido: a.club_id ? extraPorClube.get(a.club_id) ?? 0 : 0,

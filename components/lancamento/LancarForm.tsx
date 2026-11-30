@@ -8,7 +8,6 @@ import { desvincularConciliacao } from '@/lib/lancamentos'
 import { tentarConciliarAoLancar } from './useConciliacao'
 import { corrigirValorCrypto } from '@/lib/relatorio-acerto'
 import { valorAcertoCompletoPorRow, type AcertoCompletoRow } from '@/lib/pagamentos'
-import { buscarPendenciasEAntecipacaoAoVivo } from '@/lib/acertos-engine'
 import { BuscaSelect } from '@/components/BuscaSelect'
 import { ConfirmDelete } from '@/components/cadastro/ConfirmDelete'
 import { TIPOS, ehTipoSeguranca, aguardandoConfirmacao } from './ExtratoView'
@@ -133,12 +132,11 @@ export function LancarForm({ origem = 'suporte', onCreated }: { origem?: 'suport
         const completos = await Promise.all(brutos.map(async (a) => {
           if (!a.period_start || !a.period_end) return a.valor_acerto
           const row: AcertoCompletoRow = { id: a.id, import_id: a.import_id, club_external_id: '', club_name: '', valor_acerto: a.valor_acerto, club_id: clubeId, bilhetes: a.bilhetes, indicacao_valor: a.indicacao_valor, rake_total: a.rake_total, dividas_valor: a.dividas_valor }
-          const [{ valorAcertoPorId }, pendenciasPorClube] = await Promise.all([
-            valorAcertoCompletoPorRow([row], a.period_start, a.period_end),
-            buscarPendenciasEAntecipacaoAoVivo([clubeId], a.period_start, a.period_end),
-          ])
-          const base = valorAcertoPorId.get(a.id) ?? a.valor_acerto
-          return base + (pendenciasPorClube.get(clubeId) ?? 0)
+          // pendenciaCompleta=true: já traz a Antecipação do próprio período
+          // junto com a arrastada, igual o card — não soma nada por fora
+          // (dobrava o arrastado, ver comentário em valorAcertoCompletoPorRow).
+          const { valorAcertoPorId } = await valorAcertoCompletoPorRow([row], a.period_start, a.period_end, true)
+          return valorAcertoPorId.get(a.id) ?? a.valor_acerto
         }))
         if (cancelado) return
         const lista = brutos
