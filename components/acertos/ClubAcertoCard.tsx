@@ -7,6 +7,7 @@ import { getLayoutDoClube, resolverLayout, calcularTotalAcerto, corrigirValorCry
 import { getDividasAcertoDoClube, type ItemDividaAcerto } from '@/lib/dividas'
 import { getVinculosAcerto, getIndicacoes, getAgenteVinculado } from '@/lib/cadastro-api'
 import { calcularIndicacao, buscarPendenciasEAntecipacaoAoVivo, buscarMultaAtual, buscarAcertoComoAgente, buscarRakebackAgentesPorClube, type AcertoComoAgenteLinha } from '@/lib/acertos-engine'
+import { buscarDividaPagaComRake, calcularAcertoPagoComRake, type DividaPagaComRake } from '@/lib/acerto-rake'
 
 export interface AcertoCard {
   id: string
@@ -213,12 +214,23 @@ export function ClubAcertoCard({ acerto, ligaNome, periodStart, periodEnd, onClo
   // é um agente"), sem se misturar com o Total (Clube + Vinculado) de cima.
   const [agenteVinculado, setAgenteVinculado] = useState<{ id: string; nome: string } | null>(null)
   const [acertoComoAgente, setAcertoComoAgente] = useState<{ nome: string; linhas: AcertoComoAgenteLinha[]; total: number } | null>(null)
+  // Clube "Pago com Rake" (ver lib/acerto-rake.ts) — layout obrigatoriamente
+  // diferente, pedido do Cássio: qualquer clube com uma Dívida Simples ativa,
+  // "Pagar com Rake" ligado e % Rakeback preenchido vira esse card de 2
+  // partes em vez do card tradicional. Sem campo novo no cadastro do clube —
+  // os campos (% Rakeback, Pagamento Mínimo) já existem no cadastro da
+  // Dívida ("mantém lá", pedido do Cássio).
+  const [dividaRake, setDividaRake] = useState<DividaPagaComRake | null>(null)
 
   useEffect(() => {
     if (acerto.club_id) {
       supabase.from('clubs').select('fee_mtt_pct, taxa_op_pct, taxa_op_ativo, spinup_pct, security, wtr4_semanas_manual, crypto_rebate_pct, moeda, cotacao, moeda_conversao, leagues(taxa_app_pct), plataformas(nome)').eq('id', acerto.club_id).maybeSingle()
         .then(({ data }) => setClub(data as unknown as ClubSettings))
     }
+  }, [acerto.club_id])
+
+  useEffect(() => {
+    buscarDividaPagaComRake(acerto.club_id).then(setDividaRake)
   }, [acerto.club_id])
 
   useEffect(() => {
@@ -516,6 +528,27 @@ export function ClubAcertoCard({ acerto, ligaNome, periodStart, periodEnd, onClo
   // calculado, que não inclui indicação cadastrada/alterada depois. Mesmo
   // padrão já usado pra Pendências/Antecipação (pendenciasLive).
   const indicacaoLive = indicacoesDetalhe.reduce((s, d) => s + d.valor, 0)
+
+  // Taxa Operacional só entra se estiver LIGADA no cadastro do clube — mesmo
+  // campo (taxa_op_ativo) já usado no card tradicional.
+  const acertoRake = dividaRake
+    ? calcularAcertoPagoComRake({
+        divida: dividaRake,
+        rakeTotal: acerto.rake_total,
+        rakeMtt: acerto.rake_mtt,
+        rakeCash: acerto.rake_cash,
+        taxaMttValor: feeMttValor,
+        taxaCashValor: acerto.fee_cash_valor,
+        taxaSpinupValor: acerto.fee_spinup_valor,
+        taxaOperacionalValor: club?.taxa_op_ativo ? acerto.fee_operacional_valor : null,
+        ganhos: acerto.player_result,
+        bilhetes: acerto.bilhetes,
+        pendenciasAntecipacao: pendenciasLive,
+        security,
+        lancamentosLiquido,
+        indicacaoValor: indicacaoLive,
+      })
+    : null
 
   // Cada clube do grupo tem seu próprio "Acerto R$" (o total que ele sozinho
   // teria) — mostrado como quebra logo acima do Total combinado, pedido do
@@ -839,6 +872,71 @@ export function ClubAcertoCard({ acerto, ligaNome, periodStart, periodEnd, onClo
         </div>
 
         <div className="overflow-y-auto flex-1 divide-y divide-white/10">
+          {acertoRake ? (
+            <>
+              <div className="flex items-center justify-between py-1.5 px-3 text-sm">
+                <span className="text-gray-400">{t('club_acerto_card.semana')}</span>
+                <span className="text-white font-medium">{formatPeriodo(periodStart, periodEnd)}</span>
+              </div>
+              <div className="flex items-center justify-between py-1.5 px-3 text-sm">
+                <span className="text-gray-400">{t('club_acerto_card.clube_label')}</span>
+                <span className="text-gold font-medium">{clubNameDisplay}</span>
+              </div>
+              <Linha label={t('club_acerto_card.ganhos_label')} value={acertoRake.ganhos} />
+              <Linha label={t('club_acerto_card.rakeback_jogadores_label', { pct: fmtPct(acertoRake.rakebackPct) })} value={acertoRake.rakebackValor} />
+              {acertoRake.pagamentoMinimo != null && (
+                <Linha label={t('club_acerto_card.complemento_pgto_minimo_label')} value={-acertoRake.complementoPgtoMinimo} />
+              )}
+              <Linha label={t('club_acerto_card.bilhetes_label')} value={acertoRake.bilhetes} />
+              <Linha label={t('club_acerto_card.pendencias_label')} value={acertoRake.pendenciasAntecipacao} />
+              <Linha label={t('club_acerto_card.seguranca_label')} value={acertoRake.security} />
+              {lancamentosDisplay.length > 0 && (
+                <div className="py-1">
+                  <p className="px-3 pt-1.5 pb-0.5 text-[11px] uppercase tracking-wide text-gray-500">{t('club_acerto_card.lancamentos_periodo_titulo')}</p>
+                  {lancamentosDisplay.map((l) => (
+                    <div key={l.id} className="flex items-center justify-between py-1 px-3 text-sm">
+                      <span className="text-gray-400">
+                        {t(`lancamento.tipos.${l.tipo}`)}
+                        {l.descricao && <span className="text-gray-600"> · {l.descricao}</span>}
+                      </span>
+                      <span className={l.natureza === 'credito' ? 'text-success font-medium' : 'text-alert font-medium'}>
+                        {l.natureza === 'credito' ? '+' : '−'}{fmt(l.valor)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="flex items-center justify-between py-3 px-3 bg-gold/10 border-t border-gold/30">
+                <span className="text-gold font-semibold text-sm">{t('club_acerto_card.total')}</span>
+                <span className={`font-bold text-base ${acertoRake.total >= 0 ? 'text-success' : 'text-alert'}`}>{fmt(acertoRake.total)}</span>
+              </div>
+
+              <div className="py-1">
+                <Linha label={t('club_acerto_card.rake_total_label')} value={acertoRake.rakeTotal} />
+                <Linha label={t('club_acerto_card.rake_mtt_label')} value={acertoRake.rakeMtt} />
+                <Linha label={t('club_acerto_card.rake_cash_label')} value={acertoRake.rakeCash} />
+                <Linha label={t('club_acerto_card.rakeback_jogadores_label', { pct: fmtPct(acertoRake.rakebackPct) })} value={-acertoRake.rakebackValor} />
+                <Linha label={t('club_acerto_card.taxa_mtt_label', { pct: fmtPct(acerto.fee_mtt_pct_aplicado) })} value={-acertoRake.taxaMttValor} />
+                <Linha label={t('club_acerto_card.taxa_cash_label', { pct: fmtPct(acerto.taxa_cash_pct_aplicada) })} value={-acertoRake.taxaCashValor} />
+                <Linha label={t('club_acerto_card.spinup_lucro_label', { pct: fmtPct(club?.spinup_pct ?? 0) })} value={-acertoRake.taxaSpinupValor} />
+                {acertoRake.taxaOperacionalValor != null && (
+                  <Linha label={t('club_acerto_card.taxa_operacional_label', { pct: fmtPct(club?.taxa_op_pct ?? 0) })} value={-acertoRake.taxaOperacionalValor} />
+                )}
+                {acertoRake.pagamentoMinimo != null && (
+                  <Linha label={t('club_acerto_card.complemento_pgto_minimo_label')} value={acertoRake.complementoPgtoMinimo} />
+                )}
+                {indicacoesDetalhe.map((d) => (
+                  <Linha key={d.nome} label={t('club_acerto_card.indicacao_label', { pct: fmtPct(d.pct), nome: d.nome })} value={d.valor} />
+                ))}
+                <Linha label={t('club_acerto_card.divida_label')} value={-acertoRake.dividaValor} />
+                <div className="flex items-center justify-between py-1.5 px-3 text-sm border-t border-white/10 mt-1">
+                  <span className="text-white font-semibold">{t('club_acerto_card.saldo_label')}</span>
+                  <span className={`font-bold ${-acertoRake.saldoAtualizado >= 0 ? 'text-success' : 'text-alert'}`}>{fmt(-acertoRake.saldoAtualizado)}</span>
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
           {/* Sem exceção nenhuma pra Taxa MTT/Taxa Cash: o Layout da Regra do
               clube é quem decide, igual qualquer outro campo — marcado pra
               mostrar, mostra; senão, não (pedido do usuário: "não entendo
@@ -947,6 +1045,8 @@ export function ClubAcertoCard({ acerto, ligaNome, periodStart, periodEnd, onClo
                 <span className="text-gold font-semibold text-sm">{t('club_acerto_card.total_grupo_economico')}</span>
                 <span className={`font-bold text-base ${(total + acertoComoAgente.total) >= 0 ? 'text-success' : 'text-alert'}`}>{fmt(total + acertoComoAgente.total)}</span>
               </div>
+            </>
+          )}
             </>
           )}
         </div>
