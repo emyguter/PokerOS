@@ -18,7 +18,7 @@ import { TIPOS, ehTipoSeguranca, aguardandoConfirmacao } from './ExtratoView'
 const TIPOS_FORM = TIPOS.filter((tp) => !ehTipoSeguranca(tp.value))
 import { EditarLancamentoModal } from './EditarLancamentoModal'
 
-interface ClubeOpcao { id: string; name: string }
+interface ClubeOpcao { id: string; name: string; leagues: { name: string } | null }
 
 interface LancamentoRecente {
   id: string
@@ -83,7 +83,7 @@ export function LancarForm({ origem = 'suporte', onCreated }: { origem?: 'suport
   const [pagoCrypto, setPagoCrypto] = useState(false)
 
   useEffect(() => {
-    supabase.from('clubs').select('id, name').order('name').then(({ data }) => setClubes(data ?? []))
+    supabase.from('clubs').select('id, name, leagues(name)').order('name').then(({ data }) => setClubes((data ?? []) as unknown as ClubeOpcao[]))
   }, [])
 
   // Pagamento sempre precisa apontar pra um Acerto — quita uma Diferença
@@ -290,10 +290,17 @@ export function LancarForm({ origem = 'suporte', onCreated }: { origem?: 'suport
         <div className="grid grid-cols-2 gap-3">
           <div>
             <label className="block text-xs text-gray-500 mb-1.5">{t('lancamento.clube')}</label>
+            {/* Mesmo clube/plataforma vinculado entre 2 Ligas (ex: PIXGAME
+                Liga Particular + PIXGAME ORION) tem 2 cadastros com o MESMO
+                nome — sem a Liga do lado dava pra escolher o errado sem
+                perceber (achado pelo Cássio: "Qual Acerto" trazendo um valor
+                bem diferente do esperado porque o Lançamento tinha sido
+                aberto pro PIXGAME errado). Mesmo formato "{nome} [{liga}]" já
+                usado em Acerto por Clube Vinculado (ver lib/arvore-acertos.ts). */}
             <BuscaSelect
               value={clubeId}
               onChange={v => { setClubeId(v); setConfirmandoDuplicata(false) }}
-              opcoes={clubes.map(c => ({ id: c.id, nome: c.name }))}
+              opcoes={clubes.map(c => ({ id: c.id, nome: `${c.name} [${c.leagues?.name ?? '—'}]` }))}
               placeholder={t('common.selecione')}
             />
           </div>
