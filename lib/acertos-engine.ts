@@ -897,6 +897,10 @@ function avancarSemanasMulta(totalAtual: number, sequenciaDesde: string, de: str
   }
   return { total, baseAntesDaUltimaSemana, teveMulta };
 }
+// Pedido do Cássio: sobra até esse valor nunca precisa de Rollover manual
+// pra não pegar multa — ver uso abaixo.
+const MARGEM_ROLLOVER_AUTOMATICO = 10;
+
 export async function buscarSaldoArrastado(clubIds: string[], periodEnd: string): Promise<Map<string, { total: number; multa: number; pct: number }>> {
   const mapa = new Map<string, { total: number; multa: number; pct: number }>();
   if (clubIds.length === 0 || !periodEnd) return mapa;
@@ -1054,7 +1058,14 @@ export async function buscarSaldoArrastado(clubIds: string[], periodEnd: string)
       }
       if (saldo < -0.005) {
         if (sequenciaDesde === null) { sequenciaDesde = p.end; sequenciaUltimaSemana = p.end; sequenciaTotalComMulta = resto; sequenciaBaseUltimaSemana = resto; sequenciaSemMulta = false; }
-        if (p.semMulta) sequenciaSemMulta = true;
+        // Rollover automático: sobra dentro da margem (R$10) nunca pega multa
+        // sozinha, sem precisar alguém clicar Rollover na mão — pedido do
+        // Cássio depois do caso AMORIM PLUS (Pagamento redondo deixando 40
+        // centavos em aberto, cobrando 2% de multa em cima disso). Mesmo
+        // efeito do Rollover manual (rollover_sem_multa): só isenta a
+        // multa, a dívida em si continua contando normalmente em
+        // Pendências/Antecipação até ser paga de verdade.
+        if (p.semMulta || Math.abs(saldo) <= MARGEM_ROLLOVER_AUTOMATICO) sequenciaSemMulta = true;
       } else {
         sequenciaDesde = null;
         sequenciaUltimaSemana = null;
